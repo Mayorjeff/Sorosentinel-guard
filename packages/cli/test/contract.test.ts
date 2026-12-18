@@ -301,4 +301,94 @@ describe("sorosentinel contract", () => {
     expect(doc.schema).toBe("sorosentinel.cli.error/1");
     expect(doc.error.code).toBe("invalid_contract");
   });
+
+  it("rejects valid G... and M... account addresses and malformed C... addresses before making RPC calls", async () => {
+    const account = Keypair.fromRawEd25519Seed(new Uint8Array(32).fill(1)).publicKey();
+    const raw = StrKey.decodeEd25519PublicKey(account);
+    const muxedBytes = new Uint8Array(40);
+    muxedBytes.set(raw, 0);
+    muxedBytes.set([1, 2, 3, 4, 5, 6, 7, 8], 32);
+    const muxed = StrKey.encodeMed25519PublicKey(muxedBytes);
+    const badChecksum = `${CONTRACT.slice(0, -1)}${CONTRACT.endsWith("A") ? "B" : "A"}`;
+    const poisoned = `C\u202E\u0007BAD`;
+
+    for (const bad of [account, muxed, badChecksum, poisoned]) {
+      const r = await run(["contract", bad, "--rpc", RPC, "--scanner", "/bin/scan"]);
+      expect(r.code).toBe(EXIT.usage);
+      expect(r.err).toContain("is not a C... contract address");
+      expect(r.err).not.toContain("\u202E");
+      expect(r.err).not.toContain("\u0007");
+      expect(r.requests).toEqual([]);
+      lint(r.out + r.err);
+    }
+  });
+
+  it("exits 2 when the contract address argument is missing and sends nothing", async () => {
+    const r = await run(["contract", "--rpc", RPC, "--scanner", "/bin/scan"]);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.err).toContain("Usage: sorosentinel contract");
+    expect(r.requests).toEqual([]);
+    lint(r.out + r.err);
+  });
+
+  it("exits 5 cleanly when RPC returns HTTP 404, HTTP 500, or fails/times out", async () => {
+    const http404 = await run(argv(), {
+      fetch: () => Promise.resolve(new Response("not found", { status: 404 })),
+      run: scanner(report()),
+    });
+    expect(http404.code).toBe(EXIT.config);
+    expect(http404.err).toContain("could not read the ledger");
+    expect(http404.err).toContain("404");
+    lint(http404.out + http404.err);
+
+    const http500 = await run(argv(), {
+      fetch: () => Promise.resolve(new Response("server error", { status: 500 })),
+      run: scanner(report()),
+    });
+    expect(http500.code).toBe(EXIT.config);
+    expect(http500.err).toContain("could not read the ledger");
+    expect(http500.err).toContain("500");
+    lint(http500.out + http500.err);
+
+    const timeout = await run(argv(), {
+      fetch: () => Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+      run: scanner(report()),
+    });
+    expect(timeout.code).toBe(EXIT.config);
+    expect(timeout.err).toContain("could not read the ledger");
+    lint(timeout.out + timeout.err);
+  });
+
+  it("exits 5 when the RPC endpoint serves a different network", async () => {
+    const r = await run(argv(), {
+      fetch: (_url, body) => {
+        const req = JSON.parse(body) as { method: string };
+        const result = req.method === "getNetwork" ? { passphrase: Networks.TESTNET } : { latestLedger: 100, entries: [] };
+        return Promise.resolve(new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 }));
+      },
+      run: scanner(report()),
+    });
+    expect(r.code).toBe(EXIT.config);
+    expect(r.err).toContain("serves testnet, not public");
+    lint(r.out + r.err);
+  });
+
+  it("reports missing contract instance and missing code in JSON mode with exit 4", async () => {
+    const missingInstance = await run([...argv(), "--json"], { fetch: rpc(null), run: scanner(report()) });
+    expect(missingInstance.code).toBe(EXIT.unanalyzable);
+    const docInstance = JSON.parse(missingInstance.out) as { schema: string; exitCode: number; error: { code: string; note: string | null } };
+    expect(docInstance.schema).toBe("sorosentinel.cli.error/1");
+    expect(docInstance.exitCode).toBe(EXIT.unanalyzable);
+    expect(docInstance.error.code).toBe("contract_not_found");
+    expect(docInstance.error.note).toContain("archived");
+    lint(missingInstance.out + missingInstance.err);
+
+    const missingCode = await run([...argv(), "--json"], { fetch: rpc(instanceEntry(), null), run: scanner(report()) });
+    expect(missingCode.code).toBe(EXIT.unanalyzable);
+    const docCode = JSON.parse(missingCode.out) as { schema: string; exitCode: number; error: { code: string } };
+    expect(docCode.schema).toBe("sorosentinel.cli.error/1");
+    expect(docCode.exitCode).toBe(EXIT.unanalyzable);
+    expect(docCode.error.code).toBe("contract_code_not_found");
+    lint(missingCode.out + missingCode.err);
+  });
 });

@@ -138,7 +138,7 @@ function indexDoc(rows: Record<string, unknown>[]): unknown {
 }
 
 interface EnvOptions {
-  intel?: unknown | "down" | "404";
+  intel?: unknown | "down" | "404" | "500";
   rpc: RpcOptions;
 }
 
@@ -148,6 +148,7 @@ function env(o: EnvOptions): (url: string, body: string) => Promise<Response> {
     if (new URL(url).origin === INTEL) {
       if (o.intel === "down") return Promise.reject(new TypeError("fetch failed"));
       if (o.intel === "404") return Promise.resolve(new Response("{}", { status: 404 }));
+      if (o.intel === "500") return Promise.resolve(new Response("internal error", { status: 500 }));
       if (o.intel === undefined) throw new Error(`unexpected request to ${url}`);
       return Promise.resolve(new Response(JSON.stringify(o.intel), { status: 200 }));
     }
@@ -497,5 +498,123 @@ describe("sorosentinel allowances", () => {
     expect(r.code).toBe(EXIT.config);
     expect(r.err).toContain("--rpc is required");
     expect(r.requests).toEqual([]);
+  });
+
+  it("reports an empty index in JSON mode and empty RPC fallback without reassurance", async () => {
+    const json = await run(["allowances", ACCOUNT, "--json", "--rpc", RPC, "--intel", INTEL], {
+      fetch: env({ intel: indexDoc([]), rpc: {} }),
+    });
+    const doc = JSON.parse(json.out) as Doc;
+    expect(json.code).toBe(EXIT.noIssues);
+    expect(doc.rows).toEqual([]);
+    expect(doc.coverage.complete).toBe(true);
+    lint(log(json));
+
+    const fallback = await run(["allowances", ACCOUNT, "--rpc", RPC], {
+      fetch: env({ rpc: { events: [] } }),
+    });
+    expect(fallback.code).toBe(EXIT.partial);
+    expect(fallback.out).toContain("None found in indexed history since ledger 1");
+    expect(fallback.out).toContain("Absence of data is not a guarantee");
+    expect(fallback.out).toContain("NC-OLDER-HISTORY");
+    lint(log(fallback));
+  });
+
+  it("renders i128::MAX in human and JSON output without scientific notation", async () => {
+    const maxBig = (1n << 127n) - 1n;
+    const max = "170141183460469231731687303715884105727";
+    expect(maxBig.toString()).toBe(max);
+
+    const json = await run(["allowances", ACCOUNT, "--json", "--rpc", RPC, "--intel", INTEL], {
+      fetch: env({ intel: indexDoc([indexRow(TOKEN, SPENDER, max)]), rpc: { sim: () => simAmount(maxBig) } }),
+    });
+    const doc = JSON.parse(json.out) as Doc;
+    expect(json.code).toBe(EXIT.noIssues);
+    expect(doc.rows[0]?.indexed.amount).toBe(max);
+    expect(doc.rows[0]?.live?.amount).toBe(max);
+    expect(json.out).not.toMatch(/\d(?:\.\d+)?e\+\d+/i);
+    lint(log(json));
+
+    const human = await run(["allowances", ACCOUNT, "--rpc", RPC, "--intel", INTEL], {
+      fetch: env({ intel: indexDoc([indexRow(TOKEN, SPENDER, max)]), rpc: { sim: () => simAmount(maxBig) } }),
+    });
+    expect(human.code).toBe(EXIT.noIssues);
+    expect(human.out).toContain(max);
+    expect(human.out).not.toMatch(/\d(?:\.\d+)?e\+\d+/i);
+    lint(log(human));
+
+    const unverified = await run(["allowances", ACCOUNT, "--rpc", RPC, "--intel", INTEL], {
+      fetch: env({
+        intel: indexDoc([indexRow(TOKEN, SPENDER, max)]),
+        rpc: {
+          sim: () => {
+            throw new Error("rpc down");
+          },
+        },
+      }),
+    });
+    expect(unverified.code).toBe(EXIT.partial);
+    expect(unverified.out).toContain(max);
+    expect(unverified.out).not.toMatch(/\d(?:\.\d+)?e\+\d+/i);
+    lint(log(unverified));
+  });
+
+  it("exits partial when Intel API returns 500 or 404 and falls back to RPC events", async () => {
+    const err500 = await run(["allowances", ACCOUNT, "--json", "--rpc", RPC, "--intel", INTEL], {
+      fetch: env({ intel: "500", rpc: { events: [] } }),
+    });
+    const doc500 = JSON.parse(err500.out) as Doc;
+    expect(err500.code).toBe(EXIT.partial);
+    expect(doc500.intel.source).toBe("events");
+    expect(doc500.intel.detail).toContain("could not be read");
+    expect(doc500.notChecked).toContain("NC-OLDER-HISTORY");
+    lint(log(err500));
+
+    const err404 = await run(["allowances", ACCOUNT, "--json", "--rpc", RPC, "--intel", INTEL], {
+      fetch: env({ intel: "404", rpc: { events: [] } }),
+    });
+    const doc404 = JSON.parse(err404.out) as Doc;
+    expect(err404.code).toBe(EXIT.partial);
+    expect(doc404.intel.source).toBe("events");
+    expect(doc404.intel.detail).toContain("has no entry for this account");
+    expect(doc404.notChecked).toContain("NC-OLDER-HISTORY");
+    lint(log(err404));
+  });
+
+  it("exits 5 clearly when Intel API returns 500 and RPC event fallback fails", async () => {
+    const failingFallback = (url: string, body: string): Promise<Response> => {
+      if (new URL(url).origin === INTEL) return Promise.resolve(new Response("server error", { status: 500 }));
+      const req = JSON.parse(body) as { method: string };
+      if (req.method === "getEvents") return Promise.resolve(new Response("rpc down", { status: 500 }));
+      return rpc({})(url, body);
+    };
+    const text = await run(["allowances", ACCOUNT, "--rpc", RPC, "--intel", INTEL], { fetch: failingFallback });
+    expect(text.code).toBe(EXIT.config);
+    expect(text.err).toContain("did not answer the event scan");
+    lint(log(text));
+
+    const json = await run(["allowances", ACCOUNT, "--json", "--rpc", RPC, "--intel", INTEL], { fetch: failingFallback });
+    expect(json.code).toBe(EXIT.config);
+    const doc = JSON.parse(json.out) as { schema: string; exitCode: number; error: { code: string } };
+    expect(doc.schema).toBe("sorosentinel.cli.error/1");
+    expect(doc.exitCode).toBe(EXIT.config);
+    expect(doc.error.code).toBe("events_unreachable");
+    lint(log(json));
+  });
+
+  it("exits 5 clearly when RPC returns HTTP 500 or is unreachable", async () => {
+    const http500 = await run(["allowances", ACCOUNT, "--rpc", RPC, "--intel", INTEL], {
+      fetch: () => Promise.resolve(new Response("upstream error", { status: 500 })),
+    });
+    expect(http500.code).toBe(EXIT.config);
+    expect(http500.err).toContain("could not read the ledger");
+    lint(log(http500));
+
+    const offline = await run(["allowances", ACCOUNT, "--rpc", RPC, "--intel", INTEL], {
+      fetch: () => Promise.reject(new TypeError("network unreachable")),
+    });
+    expect(offline.code).toBe(EXIT.config);
+    expect(offline.err).toContain("could not read the ledger");
+    lint(log(offline));
   });
 });

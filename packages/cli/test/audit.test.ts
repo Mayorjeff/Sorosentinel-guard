@@ -364,4 +364,133 @@ describe("sorosentinel audit", () => {
     expect(doc.schema).toBe("sorosentinel.cli.error/1");
     expect(doc.error.code).toBe("invalid_address");
   });
+
+  it("exits 2 when no account address is given and sends nothing", async () => {
+    const r = await run(["audit", "--rpc", RPC]);
+    expect(r.code).toBe(EXIT.usage);
+    expect(r.err).toContain("Usage: sorosentinel audit");
+    expect(r.requests).toEqual([]);
+    lint(log(r));
+  });
+
+  it("exits 5 for a missing, directory, or unreadable --known file and sends nothing", async () => {
+    const missing = await run(["audit", ACCOUNT, "--rpc", RPC, "--known", "missing.txt"]);
+    expect(missing.code).toBe(EXIT.config);
+    expect(missing.err).toContain("File not found: missing.txt");
+    expect(missing.requests).toEqual([]);
+
+    const dir = await run(["audit", ACCOUNT, "--rpc", RPC, "--known", "adir"], { files: { adir: "DIR" } });
+    expect(dir.code).toBe(EXIT.config);
+    expect(dir.err).toContain("adir is a directory");
+    expect(dir.requests).toEqual([]);
+
+    const eacces = await run(["audit", ACCOUNT, "--rpc", RPC, "--known", "locked.txt"], { files: { "locked.txt": "EACCES" } });
+    expect(eacces.code).toBe(EXIT.config);
+    expect(eacces.err).toContain("Cannot read locked.txt");
+    expect(eacces.requests).toEqual([]);
+  });
+
+  it("handles an empty --known file cleanly without hiding account observations", async () => {
+    const clean = await run(["audit", ACCOUNT, "--json", "--rpc", RPC, "--known", "empty.txt"], {
+      files: { "empty.txt": "# comments only\n\n" },
+      fetch: rpc(entries(ledgerEntriesXdr(accountEntries(ACCOUNT)))),
+    });
+    expect(clean.code).toBe(EXIT.noIssues);
+    const cleanDoc = JSON.parse(clean.out) as { addressBook: { lookalikes: number } };
+    expect(cleanDoc.addressBook.lookalikes).toBe(0);
+
+    const withCaution = await run(["audit", ACCOUNT, "--json", "--rpc", RPC, "--known", "empty.txt"], {
+      files: { "empty.txt": "" },
+      fetch: rpc(
+        entries(
+          ledgerEntriesXdr(
+            accountEntries(ACCOUNT, {
+              signers: [{ key: xdr.SignerKey.signerKeyTypeEd25519(StrKey.decodeEd25519PublicKey(SIGNER)), weight: 255 }],
+            }),
+          ),
+        ),
+      ),
+    });
+    expect(withCaution.code).toBe(EXIT.findings);
+  });
+
+  it("exits 5 when a --known file mixes valid and invalid lines or contains a secret key", async () => {
+    const mixed = await run(["audit", ACCOUNT, "--rpc", RPC, "--known", "book.txt"], {
+      files: { "book.txt": `${OTHER} exchange\nnot-an-address bad\n` },
+    });
+    expect(mixed.code).toBe(EXIT.config);
+    expect(mixed.err).toContain("book.txt line 2");
+    expect(mixed.requests).toEqual([]);
+
+    const seed = Keypair.random().secret();
+    const secret = await run(["audit", ACCOUNT, "--rpc", RPC, "--known", "secret.txt"], {
+      files: { "secret.txt": `${OTHER} exchange\n${seed} oops\n` },
+    });
+    expect(secret.code).toBe(EXIT.config);
+    expect(log(secret)).not.toContain(seed);
+    expect(secret.requests).toEqual([]);
+  });
+
+  it("fails loud as unanalyzable when an RPC reply mixes a valid account entry with malformed or wrong-type trustline XDR", async () => {
+    const usdc = asset4("USDC", OTHER);
+    const corrupt = [
+      ...accountEntries(ACCOUNT),
+      { key: trustlineKey(ACCOUNT, usdc), xdr: "AAAA", lastModifiedLedgerSeq: 40 },
+    ];
+    const rCorrupt = await run(["audit", ACCOUNT, "--rpc", RPC, "--asset", `USDC:${OTHER}`], {
+      fetch: rpc(entries(ledgerEntriesXdr(corrupt))),
+    });
+    expect(rCorrupt.code).toBe(EXIT.unanalyzable);
+    expect(rCorrupt.err).toContain("could not be read");
+    lint(log(rCorrupt));
+
+    const wrongType = [
+      ...accountEntries(ACCOUNT),
+      {
+        key: trustlineKey(ACCOUNT, usdc),
+        xdr: xdr.LedgerEntryData.account(accountEntry(ACCOUNT)).toXdr("base64"),
+        lastModifiedLedgerSeq: 40,
+      },
+    ];
+    const rWrong = await run(["audit", ACCOUNT, "--rpc", RPC, "--asset", `USDC:${OTHER}`], {
+      fetch: rpc(entries(ledgerEntriesXdr(wrongType))),
+    });
+    expect(rWrong.code).toBe(EXIT.unanalyzable);
+    expect(rWrong.err).toContain("could not be read");
+
+    const duplicate = [...accountEntries(ACCOUNT), ...accountEntries(ACCOUNT)];
+    const rDup = await run(["audit", ACCOUNT, "--rpc", RPC], {
+      fetch: rpc(entries(ledgerEntriesXdr(duplicate))),
+    });
+    expect(rDup.code).toBe(EXIT.unanalyzable);
+    expect(rDup.err).toContain("could not be read");
+  });
+
+  it("reports hash_x and ed25519_signed_payload signers as caution observations with exit 1", async () => {
+    const hash = new Uint8Array(32).fill(5);
+    const payload = new xdr.SignerKeyEd25519SignedPayload({
+      ed25519: StrKey.decodeEd25519PublicKey(SIGNER),
+      payload: new Uint8Array([1, 2, 3, 4]),
+    });
+    const r = await run(["audit", ACCOUNT, "--json", "--rpc", RPC], {
+      fetch: rpc(
+        entries(
+          ledgerEntriesXdr(
+            accountEntries(ACCOUNT, {
+              thresholds: [1, 0, 0, 255],
+              signers: [
+                { key: xdr.SignerKey.signerKeyTypeHashX(hash), weight: 1 },
+                { key: xdr.SignerKey.signerKeyTypeEd25519SignedPayload(payload), weight: 1 },
+              ],
+            }),
+          ),
+        ),
+      ),
+    });
+    expect(r.code).toBe(EXIT.findings);
+    const doc = JSON.parse(r.out) as { observations: { code: string; caution: boolean }[] };
+    expect(doc.observations.some((o) => o.code === "hash_x_signer" && o.caution)).toBe(true);
+    expect(doc.observations.some((o) => o.code === "signed_payload_signer" && o.caution)).toBe(true);
+    lint(log(r));
+  });
 });
